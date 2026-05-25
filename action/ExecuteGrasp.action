@@ -1,0 +1,12 @@
+# Goal
+ur_suctionbot/GraspCandidate candidate
+bool dry_run
+---
+# Result
+bool success
+string message
+float64 execution_time_sec
+---
+# Feedback
+string phase        # "homing" | "hovering" | "descending" | "returning"
+float32 progress    # 0.0 to 1.0

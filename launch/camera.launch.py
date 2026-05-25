@@ -20,17 +20,21 @@ def generate_launch_description():
             ])
         ]),
         launch_arguments={
-            'enable_rgbd':                'true',
-            'enable_sync':                'true',
-            'align_depth.enable':         'true',
-            'enable_color':               'true',
-            'enable_depth':               'true',
-            'pointcloud.enable':          'true',
-            'spatial_filter.enable':      'true',
-            'temporal_filter.enable':     'true',
-            'hole_filling_filter.enable': 'false',
-            'depth_module.depth_profile': '848x480x30',
-            'rgb_camera.color_profile':   '848x480x30',
+            'enable_rgbd':                        'true',
+            'enable_sync':                        'true',
+            'align_depth.enable':                 'true',
+            'enable_color':                       'true',
+            'enable_depth':                       'true',
+            'depth_module.depth_profile':         '1280x720x5',
+            'rgb_camera.color_profile':           '1280x720x5',
+            'pointcloud.enable':                  'true',
+            'decimation_filter.enable':           'true',
+            'decimation_filter.filter_magnitude': '1',
+            'spatial_filter.enable':              'true',
+            'temporal_filter.enable':             'true',
+            'hole_filling_filter.enable':         'false',
+
+            'publish_tf':                         'true',
         }.items()
     )
 

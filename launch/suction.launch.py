@@ -41,7 +41,7 @@ def generate_launch_description():
                     'std_win':          0,
                     'cup_diameter_mm':  30.0,
                     'ransac_iters':     50,
-                    'ransac_tol_mm':    3.0,
+                    'ransac_tol_mm':    2.0,
                     'depth_scale':      0.001,
                 }],
                 output='screen',
