@@ -19,10 +19,26 @@ def score_sobel(
     W: int,                 # image width
     win: int,               # Std filter window size in pixels (should match cup footprint)
     approach: np.ndarray,   # (3,) unit vector — robot gripper approach direction
+    theta_max_deg: float = 15.0,
+    band_deg: float = 5.0,
 ) -> np.ndarray:
     
     """Compute Sobel-based suction scores for every point.    """
     import cv2
+
+    def tilt_feasibility(normals, approach, theta_max_deg=15.0, band_deg=5.0):
+        """Soft-shoulder tilt term in [0,1]: ~1 within the cup's tilt capability,
+        rolls off across +/- band_deg around theta_max_deg, exactly 0 past it.
+        angle = arccos(|normal . approach|), the surface tilt from the approach axis."""
+        a = approach / (np.linalg.norm(approach) + 1e-9)
+        cos_t = np.clip(np.abs(normals @ a), -1.0, 1.0)
+        angle = np.degrees(np.arccos(cos_t))
+        lo = theta_max_deg - band_deg
+        hi = theta_max_deg + band_deg
+        t  = np.clip((angle - lo) / max(hi - lo, 1e-6), 0.0, 1.0)
+        s  = t * t * (3.0 - 2.0 * t)
+        return (1.0 - s).astype(np.float32)
+
 
     # Build an organised point cloud image: each pixel stores its 3-D position.
     pc_img = np.zeros((H, W, 3), dtype=np.float32)
@@ -40,10 +56,11 @@ def score_sobel(
 
     mean_std = np.mean(std_filt(nmap, win), axis=2)
 
-    mx       = mean_std.max()
-    flatness = (1.0 - mean_std / mx) if mx > 1e-9 else np.ones((H, W), dtype=np.float32)
+    SIGMA_TOL = 0.3   # std of unit-normal components at which surface is unsealable
+    flatness  = np.clip(1.0 - mean_std / SIGMA_TOL, 0.0, 1.0).astype(np.float32)
 
     flat_pt       = flatness[v, u]
     sobel_normals = nmap[v, u]
-    approach_alignment = np.abs(sobel_normals @ approach)
-    return (flat_pt * approach_alignment).astype(np.float32)
+    feas = tilt_feasibility(sobel_normals, approach, theta_max_deg, band_deg)
+    scores = (flat_pt * feas).astype(np.float32)
+    return scores

@@ -54,6 +54,8 @@ class SuctionNode(Node):
         self.declare_parameter('ransac_iters',     50)
         self.declare_parameter('ransac_tol_mm',    3.0)
         self.declare_parameter('depth_scale',      0.001)
+        self.declare_parameter('tilt_theta_max_deg', 15.0)
+        self.declare_parameter('tilt_band_deg',       5.0)
         self._load_params()
 
         # Camera intrinsics, filled by _info_cb
@@ -105,6 +107,8 @@ class SuctionNode(Node):
         self.ransac_iters  = self.get_parameter('ransac_iters').value
         self.ransac_tol_mm = self.get_parameter('ransac_tol_mm').value
         self.depth_scale   = self.get_parameter('depth_scale').value
+        self.tilt_theta_max_deg = self.get_parameter('tilt_theta_max_deg').value
+        self.tilt_band_deg      = self.get_parameter('tilt_band_deg').value
 
     # ----- Callbacks ---------------------------------------------------------
 
@@ -176,25 +180,23 @@ class SuctionNode(Node):
         xyz = np.stack([x, y, z], axis=1).astype(np.float32)
         return xyz, u_idx.astype(np.int32), v_idx.astype(np.int32), H, W
 
-    def from_masked_pointcloud(self, msg: PointCloud2):
+    def from_masked_pointcloud(self, msg):
         """Parse a masked PointCloud2. Fields: x y z u v mask_id, point_step=24."""
-        n = msg.width
-        data = msg.data
-        step = msg.point_step
+        point_dtype = np.dtype([
+            ('x', '<f4'), ('y', '<f4'), ('z', '<f4'),
+            ('u', '<i4'), ('v', '<i4'), ('mask_id', '<i4'),
+        ])
 
-        xyz = np.zeros((n, 3), dtype=np.float32)
-        u = np.zeros(n, dtype=np.int32)
-        v = np.zeros(n, dtype=np.int32)
-        mask_id = np.zeros(n, dtype=np.int32)
-
-        for i in range(n):
-            off = i * step
-            x, y, z, ui, vi, mid = struct.unpack_from('fffiii', data, off)
-            xyz[i] = [x, y, z]
-            u[i] = ui
-            v[i] = vi
-            mask_id[i] = mid
-
+        arr = np.frombuffer(bytes(msg.data), dtype=point_dtype, count=msg.width)
+ 
+        xyz     = np.empty((msg.width, 3), dtype=np.float32)
+        xyz[:, 0] = arr['x']
+        xyz[:, 1] = arr['y']
+        xyz[:, 2] = arr['z']
+        u       = arr['u'].astype(np.int32)
+        v       = arr['v'].astype(np.int32)
+        mask_id = arr['mask_id'].astype(np.int32)
+ 
         H = int(self.cy * 2) if self.cy else 480
         W = int(self.cx * 2) if self.cx else 848
         return xyz, u, v, mask_id, H, W
@@ -257,14 +259,14 @@ class SuctionNode(Node):
                 f'  object {obj_id}: {len(xyz)} pts | win={win}px | running {method}')
 
             if method == 'knn':
-                obj_scores = score_knn(xyz, u, v, H, W, self.knn_k, win, approach)
+                obj_scores = score_knn(xyz, u, v, H, W, self.knn_k, win, approach, self.tilt_theta_max_deg, self.tilt_band_deg)
             elif method == 'sobel':
-                obj_scores = score_sobel(xyz, u, v, H, W, win, approach)
+                obj_scores = score_sobel(xyz, u, v, H, W, win, approach, self.tilt_theta_max_deg, self.tilt_band_deg)
             elif method == 'ransac':
                 cup = self.cup_mm if self.cup_mm > 0 else None
                 obj_scores = score_ransac(
                     xyz, u, v, H, W, win, cup, self.ransac_iters,
-                    self.ransac_tol_mm, approach, self.fx)
+                    self.ransac_tol_mm, approach, self.fx, self.tilt_theta_max_deg, self.tilt_band_deg)
             else:
                 raise ValueError(f'Unknown method: {method}')
 
@@ -272,8 +274,20 @@ class SuctionNode(Node):
             smoothed = self._smooth_scores(obj_scores, u, v, H, W, win)
             all_scores[idxs] = smoothed
 
-            best_local = int(np.argmax(smoothed))
+            # among patches clearing the sealing-quality threshold, choose the one with the smallest horizontal lever arm to the object centroid
+            gate = smoothed >= self.threshold
+            if np.any(gate):
+                centroid = xyz.mean(axis=0)                       # object centroid (CoM proxy)
+                a = approach / (np.linalg.norm(approach) + 1e-9)
+                d = xyz - centroid
+                d_horiz = d - np.outer(d @ a, a)                  # offset perpendicular to lift
+                dist = np.linalg.norm(d_horiz, axis=1)
+                dist[~gate] = np.inf                              # exclude sub-threshold points
+                best_local = int(np.argmin(dist))
+            else:
+                best_local = int(np.argmax(smoothed))
             candidates.append((int(obj_id), idxs[best_local], float(smoothed[best_local])))
+
             self.get_logger().info(
                 f'  object {obj_id}: best score = {smoothed[best_local]:.3f}')
 
@@ -295,6 +309,9 @@ class SuctionNode(Node):
     # ----- Service -----------------------------------------------------------
 
     def _compute_cb(self, request, response):
+        import copy
+        viz_header = copy.copy(self._last_header)
+        
         if self._last_depth is None:
             response.success = False
             response.message = 'No depth frame received yet'
@@ -321,13 +338,15 @@ class SuctionNode(Node):
 
         try:
             scores, xyz, u, v, candidates = self._compute_scores(method)
-            self._publish_candidates(candidates, xyz, scores, self._last_header)
+            
+            viz_header.stamp = self.get_clock().now().to_msg()
+            self._publish_candidates(candidates, xyz, scores, viz_header)
 
             best_obj_id, best_idx, best_score = max(candidates, key=lambda c: c[2])
             best_pt = xyz[best_idx]
 
             score_msg = SuctionScore()
-            score_msg.header = self._last_header
+            score_msg.header = viz_header
             score_msg.scores = scores.tolist()
             score_msg.method = method
             score_msg.threshold = threshold
@@ -335,7 +354,7 @@ class SuctionNode(Node):
                 Point(x=float(p[0]), y=float(p[1]), z=float(p[2])) for p in xyz]
 
             grasp = GraspCandidate()
-            grasp.header = self._last_header
+            grasp.header = viz_header
             grasp.score = float(scores[best_idx])
             grasp.method = method
             grasp.cup_diameter_mm = self.cup_mm
@@ -346,7 +365,7 @@ class SuctionNode(Node):
 
             self.pub_scores.publish(score_msg)
             self.pub_best.publish(grasp)
-            self.publish_visualization(scores, xyz, self._last_header)
+            self.publish_visualization(scores, xyz, viz_header)
 
             response.success = True
             response.message = f'Best score: {grasp.score:.3f}'

@@ -13,10 +13,8 @@ sys.modules.setdefault("open3d.ml", type(sys)("open3d.ml"))
 import numpy as np
 import open3d as o3d
 
-
-def gpu_available() -> bool:
-    return False
-
+FLATNESS_MODE = "rms_mm" # "rms_mm" or "inlier_ratio"
+SEAL_TOL_MM   = 2.0   # max RMS surface deviation (mm) a cup can still seal over.
 
 def score_ransac(
     xyz: np.ndarray,
@@ -30,10 +28,24 @@ def score_ransac(
     tol_mm: float,
     approach: np.ndarray,
     fx: float,
-    use_gpu: bool = False,
+    theta_max_deg: float = 15.0,
+    band_deg: float = 5.0,
 ) -> np.ndarray:
     import cv2, time
     t0 = time.perf_counter()
+
+    def tilt_feasibility(normals, approach, theta_max_deg=15.0, band_deg=5.0):
+        """Soft-shoulder tilt term in [0,1]: ~1 within the cup's tilt capability,
+        rolls off across +/- band_deg around theta_max_deg, exactly 0 past it.
+        angle = arccos(|normal . approach|), the surface tilt from the approach axis."""
+        a = approach / (np.linalg.norm(approach) + 1e-9)
+        cos_t = np.clip(np.abs(normals @ a), -1.0, 1.0)
+        angle = np.degrees(np.arccos(cos_t))
+        lo = theta_max_deg - band_deg
+        hi = theta_max_deg + band_deg
+        t  = np.clip((angle - lo) / max(hi - lo, 1e-6), 0.0, 1.0)
+        s  = t * t * (3.0 - 2.0 * t)
+        return (1.0 - s).astype(np.float32) 
 
     if cup_size_mm is not None:
         radius = (cup_size_mm / 2.0) / 1000.0
@@ -55,7 +67,7 @@ def score_ransac(
         _, idx, _ = tree.search_radius_vector_3d(xyz[i], radius)
         nb_lists.append(list(idx))
 
-    inlier_ratio = np.zeros(n, dtype=np.float32)
+    flatness     = np.zeros(n, dtype=np.float32)
     best_normals = np.zeros((n, 3), dtype=np.float32)
     best_normals[:, 2] = 1.0
 
@@ -66,34 +78,43 @@ def score_ransac(
             continue
 
         nb   = xyz[idx]
-        nb_c = nb - nb.mean(axis=0)
 
         tri   = rng.integers(0, m, size=(iters, 3))
-        s     = nb[tri]
-        v1    = s[:, 1] - s[:, 0]
-        v2    = s[:, 2] - s[:, 0]
+        s0   = nb[tri[:, 0]]                            # (iters, 3) anchor points
+        v1   = nb[tri[:, 1]] - s0
+        v2   = nb[tri[:, 2]] - s0
         nrms  = np.cross(v1, v2)
         lens  = np.linalg.norm(nrms, axis=1)
         valid = lens > 1e-9
         if not valid.any():
             continue
-        nrms[valid]  /= lens[valid, None]
-        nrms[~valid]  = 0.0
+        nrms = nrms[valid] / lens[valid, None]
+        s0   = s0[valid]                                
 
-        dists  = np.abs(nb_c @ nrms[valid].T)
-        counts = (dists < dist_thr).sum(axis=0)
-        best_j   = int(np.argmax(counts))
-        best_cnt = int(counts[best_j])
-
-        inlier_ratio[i] = best_cnt / m
-
-        best_n = nrms[valid][best_j]
+        diff   = nb[None, :, :] - s0[:, None, :] 
+        dists  = np.abs(np.einsum('hjc,hc->hj', diff, nrms))
+        counts = (dists < dist_thr).sum(axis=1)
+        best_h = int(np.argmax(counts))
+ 
+        best_n = nrms[best_h]
         if np.dot(best_n, approach) < 0:
             best_n = -best_n
         best_normals[i] = best_n
 
-    approach_alignment = np.abs(best_normals @ approach).astype(np.float32)
-    scores = (inlier_ratio * approach_alignment).astype(np.float32)
+        if FLATNESS_MODE == "rms_mm":
+            # Absolute flatness: RMS deviation of inliers from the winning plane.
+            d_best = dists[best_h]
+            inliers = d_best[d_best < dist_thr]
+            if len(inliers) >= 3:
+                rms_mm = float(np.sqrt(np.mean(inliers ** 2)) * 1000.0)
+            else:
+                rms_mm = SEAL_TOL_MM  # too few inliers -> treat as unsealed
+            flatness[i] = np.clip(1.0 - rms_mm / SEAL_TOL_MM, 0.0, 1.0)
+        else:  # "inlier_ratio" — original report eq. (5)
+            flatness[i] = counts[best_h] / m
+
+    feas = tilt_feasibility(best_normals, approach, theta_max_deg, band_deg)
+    scores = (flatness * feas).astype(np.float32)
 
     # Soft edge penalty — weight linearly from 0 at the object boundary
     # up to 1.0 at one cup radius distance from the edge.
