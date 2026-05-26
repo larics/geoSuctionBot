@@ -68,6 +68,7 @@ def score_knn(
     approach: np.ndarray,   # (3,) unit vector — robot gripper approach direction
     theta_max_deg: float = 15.0,
     band_deg: float = 5.0,
+    sigma_tol: float = 0.15,    # std of unit-normal components at which surface is unsealable
 ) -> np.ndarray:
     """Compute KNN-based suction scores for every point.    """
 
@@ -93,8 +94,7 @@ def score_knn(
 
     mean_std = np.mean(std_filt(nmap, win), axis=2)
 
-    SIGMA_TOL = 0.3   # std of unit-normal components at which surface is unsealable
-    flatness  = np.clip(1.0 - mean_std / SIGMA_TOL, 0.0, 1.0).astype(np.float32)
+    flatness = np.clip(1.0 - mean_std / max(sigma_tol, 1e-6), 0.0, 1.0).astype(np.float32)
     flat_pt = flatness[v, u]
     scores = (flat_pt * feas).astype(np.float32)
     return scores

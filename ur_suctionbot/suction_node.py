@@ -56,6 +56,7 @@ class SuctionNode(Node):
         self.declare_parameter('depth_scale',      0.001)
         self.declare_parameter('tilt_theta_max_deg', 15.0)
         self.declare_parameter('tilt_band_deg',       5.0)
+        self.declare_parameter('sigma_tol', 0.15)
         self._load_params()
 
         # Camera intrinsics, filled by _info_cb
@@ -109,7 +110,7 @@ class SuctionNode(Node):
         self.depth_scale   = self.get_parameter('depth_scale').value
         self.tilt_theta_max_deg = self.get_parameter('tilt_theta_max_deg').value
         self.tilt_band_deg      = self.get_parameter('tilt_band_deg').value
-
+        self.sigma_tol = self.get_parameter('sigma_tol').value
     # ----- Callbacks ---------------------------------------------------------
 
     def _info_cb(self, msg: CameraInfo):
@@ -227,7 +228,7 @@ class SuctionNode(Node):
                 return win_px
         return 25
 
-    def _compute_scores(self, method):
+    def _compute_scores(self, method, threshold, theta_max_deg, band_deg, sigma_tol):
         xyz_all, u_all, v_all, mask_ids, H, W = self.from_masked_pointcloud(
             self._masked_points)
 
@@ -259,14 +260,14 @@ class SuctionNode(Node):
                 f'  object {obj_id}: {len(xyz)} pts | win={win}px | running {method}')
 
             if method == 'knn':
-                obj_scores = score_knn(xyz, u, v, H, W, self.knn_k, win, approach, self.tilt_theta_max_deg, self.tilt_band_deg)
+                obj_scores = score_knn(xyz, u, v, H, W, self.knn_k, win, approach, theta_max_deg, band_deg, sigma_tol)
             elif method == 'sobel':
-                obj_scores = score_sobel(xyz, u, v, H, W, win, approach, self.tilt_theta_max_deg, self.tilt_band_deg)
+                obj_scores = score_sobel(xyz, u, v, H, W, win, approach, theta_max_deg, band_deg, sigma_tol)
             elif method == 'ransac':
                 cup = self.cup_mm if self.cup_mm > 0 else None
                 obj_scores = score_ransac(
                     xyz, u, v, H, W, win, cup, self.ransac_iters,
-                    self.ransac_tol_mm, approach, self.fx, self.tilt_theta_max_deg, self.tilt_band_deg)
+                    self.ransac_tol_mm, approach, self.fx, theta_max_deg, band_deg)
             else:
                 raise ValueError(f'Unknown method: {method}')
 
@@ -275,7 +276,7 @@ class SuctionNode(Node):
             all_scores[idxs] = smoothed
 
             # among patches clearing the sealing-quality threshold, choose the one with the smallest horizontal lever arm to the object centroid
-            gate = smoothed >= self.threshold
+            gate = smoothed >= threshold
             if np.any(gate):
                 centroid = xyz.mean(axis=0)                       # object centroid (CoM proxy)
                 a = approach / (np.linalg.norm(approach) + 1e-9)
@@ -333,11 +334,14 @@ class SuctionNode(Node):
 
         method = request.method or self.method
         threshold = request.threshold or self.threshold
+        theta_max_deg = request.theta_max_deg or self.tilt_theta_max_deg
+        band_deg      = request.band_deg or self.tilt_band_deg
+        sigma_tol     = request.sigma_tol or self.sigma_tol
         if request.cup_diameter_mm > 0:
             self.cup_mm = request.cup_diameter_mm
 
         try:
-            scores, xyz, u, v, candidates = self._compute_scores(method)
+            scores, xyz, u, v, candidates = self._compute_scores(method, threshold, theta_max_deg, band_deg, sigma_tol)
             
             viz_header.stamp = self.get_clock().now().to_msg()
             self._publish_candidates(candidates, xyz, scores, viz_header)

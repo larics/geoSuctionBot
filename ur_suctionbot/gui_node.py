@@ -70,17 +70,29 @@ class SuctionGUI:
         # Parameters
         params = ttk.LabelFrame(self.root, text='Parameters')
         params.pack(fill='x', **pad)
-        self.threshold = tk.DoubleVar(value=0.5)
-        self.cup = tk.DoubleVar(value=30.0)
+        self.threshold = tk.DoubleVar(value=0.7)
+        self.cup = tk.DoubleVar(value=20.0)
         self.dry_run = tk.BooleanVar(value=False)
+        self.theta_max = tk.DoubleVar(value=15.0)
+        self.band      = tk.DoubleVar(value=10.0)
+        self.sigma_tol = tk.DoubleVar(value=0.35)
         ttk.Label(params, text='Threshold (0-1)').grid(row=0, column=0, sticky='w', padx=8, pady=2)
         ttk.Spinbox(params, from_=0.0, to=1.0, increment=0.05,
                     textvariable=self.threshold, width=8).grid(row=0, column=1, padx=8, pady=2)
         ttk.Label(params, text='Cup \u00f8 (mm)').grid(row=1, column=0, sticky='w', padx=8, pady=2)
         ttk.Spinbox(params, from_=0.0, to=100.0, increment=5.0,
                     textvariable=self.cup, width=8).grid(row=1, column=1, padx=8, pady=2)
-        ttk.Checkbutton(params, text='Dry run (plan only, no motion)',
-                        variable=self.dry_run).grid(row=2, column=0, columnspan=2, sticky='w', padx=8, pady=2)
+        ttk.Label(params, text='θ_max (deg)').grid(row=2, column=0, sticky='w', padx=8, pady=2)
+        ttk.Spinbox(params, from_=0.0, to=60.0, increment=1.0,
+                    textvariable=self.theta_max, width=8).grid(row=2, column=1, padx=8, pady=2)
+
+        ttk.Label(params, text='Band (deg)').grid(row=3, column=0, sticky='w', padx=8, pady=2)
+        ttk.Spinbox(params, from_=0.0, to=30.0, increment=1.0,
+                    textvariable=self.band, width=8).grid(row=3, column=1, padx=8, pady=2)
+
+        ttk.Label(params, text='σ_tol (0-0.5)').grid(row=4, column=0, sticky='w', padx=8, pady=2)
+        ttk.Spinbox(params, from_=0.01, to=0.5, increment=0.01,
+                    textvariable=self.sigma_tol, width=8).grid(row=4, column=1, padx=8, pady=2)
 
         # Actions. Buttons that move the arm are tinted red
         actions = ttk.LabelFrame(self.root, text='Actions')
@@ -151,6 +163,9 @@ class SuctionGUI:
         req.method = self.method.get()
         req.threshold = float(self.threshold.get())
         req.cup_diameter_mm = float(self.cup.get())
+        req.theta_max_deg = float(self.theta_max.get())
+        req.band_deg = float(self.band.get())
+        req.sigma_tol = float(self.sigma_tol.get())
         return req
 
     def _grasp_goal(self):

@@ -1,6 +1,9 @@
 string method
 float32 threshold
 float32 cup_diameter_mm
+float32 theta_max_deg
+float32 band_deg
+float32 sigma_tol
 ---
 ur_suctionbot/GraspCandidate best_candidate
 ur_suctionbot/SuctionScore all_scores
