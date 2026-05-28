@@ -3,6 +3,16 @@
 
 Drives the camera, segmentation, suction-scoring and arm nodes over their
 services/action. Run with:  ros2 run ur_suctionbot gui_node.py
+
+Logging model (3-level hierarchy):
+  trial_id   physical scene  — one object, one pose, one deform level
+             (bumped manually with "New trial")
+  frame_id   one segmentation — auto-increments on every Segment; groups the
+             per-method Compute rows that share a single frozen point cloud
+  repeat_idx Compute index within the current frame — resets on each Segment
+
+A saved frame (RGB/depth/mask/bbox) is written once per Segment and shared by
+every Compute row of that frame (image_name column).
 """
 
 import csv
@@ -33,6 +43,16 @@ OK_COLOR   = '#00cc44'
 DOWN_COLOR = '#cc2200'
 IDLE_COLOR = 'gray'
 
+CSV_HEADER = [
+    'experiment', 'timestamp', 'trial_id', 'frame_id', 'repeat_idx', 'trial_note',
+    'image_name', 'method', 'deformation_level',
+    'vlm_ms', 'sam_ms', 'scoring_ms', 'total_ms',
+    'grasp_x', 'grasp_y', 'grasp_z', 'score', 'num_objects',
+    'grasp_success',   # filled later by the post-Execute popup
+]
+
+
+# ── ROS node ──────────────────────────────────────────────────────────────────
 
 class GuiNode(Node):
     def __init__(self):
@@ -45,7 +65,6 @@ class GuiNode(Node):
         self.clear_mask = self.create_client(Trigger,        f'{ns}/suction/clear_mask')
         self.grasp      = ActionClient(self, ExecuteGrasp,   f'{ns}/arm/execute_grasp')
 
-        # Latest camera frames (thread-safe via _lock)
         self._lock       = threading.Lock()
         self._last_color = None
         self._last_depth = None
@@ -64,7 +83,6 @@ class GuiNode(Node):
             self._last_depth = arr.copy()
 
     def latest_frames(self):
-        """Return (color_rgb, depth_uint16) copies or None if not yet received."""
         with self._lock:
             if self._last_color is None or self._last_depth is None:
                 return None
@@ -114,11 +132,11 @@ class SuctionGUI:
         self.sigma_tol = tk.DoubleVar(value=0.35)
 
         rows = [
-            ('Threshold (0-1)', self.threshold, 0.0, 1.0,  0.05),
-            ('Cup \u00f8 (mm)', self.cup,        0.0, 100.0, 5.0),
-            ('\u03b8_max (deg)', self.theta_max, 0.0,  60.0, 1.0),
-            ('Band (deg)',       self.band,       0.0,  30.0, 1.0),
-            ('\u03c3_tol (0-0.5)', self.sigma_tol, 0.01, 0.5, 0.01),
+            ('Threshold (0-1)',     self.threshold, 0.0,  1.0,   0.05),
+            ('Cup \u00f8 (mm)',     self.cup,       0.0,  100.0, 5.0),
+            ('\u03b8_max (deg)',    self.theta_max, 0.0,  60.0,  1.0),
+            ('Band (deg)',          self.band,      0.0,  30.0,  1.0),
+            ('\u03c3_tol (0-0.5)',  self.sigma_tol, 0.01, 0.5,   0.01),
         ]
         for r, (label, var, lo, hi, inc) in enumerate(rows):
             ttk.Label(params, text=label).grid(row=r, column=0, sticky='w', padx=8, pady=2)
@@ -133,9 +151,21 @@ class SuctionGUI:
         self.csv_enabled        = tk.BooleanVar(value=False)
         self.log_dir            = tk.StringVar(value=os.path.expanduser('~/geosuctionbot_logs'))
         self.deformation        = tk.IntVar(value=1)
+        self.experiment         = tk.StringVar(value='exp1')
         self.trial_id           = tk.StringVar(value='trial_001')
         self.trial_note         = tk.StringVar(value='')
-        self._repeat_idx        = 0
+
+        self._repeat_idx           = 0
+        self._frame_id             = 0
+        self._current_frame_stem   = None
+        self._pending_success_row  = False
+
+        # Segmentation cache (filled on each Segment)
+        self._last_seg_mask    = None
+        self._last_seg_boxes   = None
+        self._last_vlm_ms      = None
+        self._last_sam_ms      = None
+        self._last_num_objects = None
 
         ttk.Checkbutton(logging, text='Save frame (RGB + depth + mask + bbox)',
                         variable=self.save_frame_enabled).grid(
@@ -165,6 +195,17 @@ class SuctionGUI:
         ttk.Entry(logging, textvariable=self.trial_note, width=30).grid(
             row=5, column=1, columnspan=2, sticky='ew', padx=8, pady=2)
 
+        exp_row = ttk.Frame(logging)
+        exp_row.grid(row=6, column=0, columnspan=3, sticky='w', padx=6, pady=2)
+        ttk.Label(exp_row, text='Experiment').pack(side='left', padx=(2, 6))
+        for e in ('exp1', 'exp2', 'exp3'):
+            ttk.Radiobutton(exp_row, text=e, variable=self.experiment,
+                            value=e).pack(side='left', padx=4)
+
+        self.lbl_frame = tk.Label(logging, text='frame_id: 0   repeat: 0',
+                                  font=('monospace', 9), fg='#555')
+        self.lbl_frame.grid(row=7, column=0, columnspan=3, sticky='w', padx=8, pady=(2, 4))
+
         logging.columnconfigure(1, weight=1)
 
         # ── Actions ───────────────────────────────────────────────────────────
@@ -184,7 +225,6 @@ class SuctionGUI:
             btn.grid(row=r, column=c, sticky='ew', padx=4, pady=3)
             self.buttons[key] = btn
 
-        # AUTO button + execute checkbox on the same row
         self.auto_execute = tk.BooleanVar(value=False)
         self.auto_execute.trace_add('write', lambda *_: self._refresh_auto_label())
 
@@ -196,7 +236,6 @@ class SuctionGUI:
         ttk.Checkbutton(actions, text='Execute',
                         variable=self.auto_execute).grid(
                             row=2, column=1, sticky='w', padx=8, pady=(6, 3))
-
         self._refresh_auto_label()
 
         actions.columnconfigure(0, weight=1)
@@ -213,16 +252,6 @@ class SuctionGUI:
         self.statusbar = tk.Label(self.root, text='Ready', bd=1, relief='sunken', anchor='w')
         self.statusbar.pack(fill='x', side='bottom')
 
-        # ── Segmentation cache (filled by _segment_done) ──────────────────────
-        self._last_seg_mask    = None   # numpy uint8 labeled
-        self._last_seg_boxes   = None   # list of dicts
-        self._last_vlm_ms      = None
-        self._last_sam_ms      = None
-        self._last_num_objects = None
-
-        # ── CSV pending-success state ─────────────────────────────────────────
-        self._pending_success_row = False
-
         self.poll_nodes()
 
     # ── Helpers ───────────────────────────────────────────────────────────────
@@ -231,7 +260,6 @@ class SuctionGUI:
         self.statusbar.config(text=text)
 
     def ui(self, fn, *args):
-        """Run a callback on the Tk thread (futures fire on the ROS thread)."""
         self.root.after(0, fn, *args)
 
     def poll_nodes(self):
@@ -252,23 +280,25 @@ class SuctionGUI:
         self.lbl_score.config(text=f'Score:  {score:.3f}')
         self.lbl_method.config(text=f'Method: {method}')
 
+    def _update_frame_label(self):
+        self.lbl_frame.config(
+            text=f'frame_id: {self._frame_id}   repeat: {self._repeat_idx}')
+
     def _compute_request(self):
         req = ComputeSuction.Request()
-        req.method         = self.method.get()
-        req.threshold      = float(self.threshold.get())
+        req.method          = self.method.get()
+        req.threshold       = float(self.threshold.get())
         req.cup_diameter_mm = float(self.cup.get())
-        req.theta_max_deg  = float(self.theta_max.get())
-        req.band_deg       = float(self.band.get())
-        req.sigma_tol      = float(self.sigma_tol.get())
+        req.theta_max_deg   = float(self.theta_max.get())
+        req.band_deg        = float(self.band.get())
+        req.sigma_tol       = float(self.sigma_tol.get())
         return req
 
     def _grasp_goal(self):
         goal           = ExecuteGrasp.Goal()
-        goal.candidate = GraspCandidate()  # arm node uses latest published best
+        goal.candidate = GraspCandidate()
         goal.dry_run   = bool(self.dry_run.get())
         return goal
-
-    # ── Trial / logging helpers ───────────────────────────────────────────────
 
     def _new_trial(self):
         current = self.trial_id.get().strip()
@@ -278,8 +308,7 @@ class SuctionGUI:
         except (ValueError, IndexError):
             nxt = 'trial_001'
         self.trial_id.set(nxt)
-        self._repeat_idx = 0
-        self.status(f'New trial: {nxt}  (repeat counter reset)')
+        self.status(f'New trial: {nxt}')
 
     def _refresh_auto_label(self):
         if self.auto_execute.get():
@@ -288,8 +317,10 @@ class SuctionGUI:
             text = 'AUTO  \u00b7  segment \u2192 compute'
         self.buttons['auto'].config(text=text)
 
+    # ── Frame lifecycle ───────────────────────────────────────────────────────
+
     def _cache_seg_result(self, r):
-        """Store segmentation outputs for use in the next _handle_logging call."""
+        """Store segmentation outputs, then open a new frame."""
         try:
             m = r.mask
             if m.height > 0 and m.width > 0:
@@ -303,85 +334,84 @@ class SuctionGUI:
             self._last_num_objects = int(r.num_objects)
         except Exception as e:
             self.node.get_logger().warn(f'Seg cache failed: {e}')
+        self._begin_new_frame()
 
-    def _handle_logging(self, compute_resp, best):
-        """Save frame files and/or append a CSV row after a successful compute."""
-        save   = self.save_frame_enabled.get()
-        csv_on = self.csv_enabled.get()
-        if not (save or csv_on):
+    def _begin_new_frame(self):
+        """Increment frame_id, reset repeat counter, and (if enabled) save the
+        frame files once. All subsequent Compute rows reference this frame."""
+        self._frame_id  += 1
+        self._repeat_idx = 0
+        self._current_frame_stem = (
+            f'frame_{self._frame_id:04d}_' + time.strftime('%Y%m%d_%H%M%S'))
+        self._update_frame_label()
+
+        if not self.save_frame_enabled.get():
             return
 
-        # Unique basename shared by all files from this frame
-        stem = (time.strftime('frame_%Y%m%d_%H%M%S_')
-                + f'{int(time.time() * 1e6) % 1_000_000:06d}')
-        root = self.log_dir.get()
-        os.makedirs(root, exist_ok=True)
-
-        # ── Save frame files ──────────────────────────────────────────────────
-        if save:
-            frames_dir = os.path.join(root, 'frames')
-            os.makedirs(frames_dir, exist_ok=True)
-            frames = self.node.latest_frames()
-            if frames is None:
-                self.status('Save skipped: no RGB/depth received yet')
-            else:
-                color, depth = frames
-                cv2.imwrite(
-                    os.path.join(frames_dir, f'{stem}_rgb.png'),
+        frames_dir = os.path.join(self.log_dir.get(), 'frames')
+        os.makedirs(frames_dir, exist_ok=True)
+        frames = self.node.latest_frames()
+        if frames is None:
+            self.status('Frame save skipped: no RGB/depth received yet')
+            return
+        color, depth = frames
+        stem = self._current_frame_stem
+        cv2.imwrite(os.path.join(frames_dir, f'{stem}_rgb.png'),
                     cv2.cvtColor(color, cv2.COLOR_RGB2BGR))
-                # 16-bit PNG — lossless, readable via cv2.imread(..., IMREAD_UNCHANGED)
-                cv2.imwrite(
-                    os.path.join(frames_dir, f'{stem}_depth.png'), depth)
-                if self._last_seg_mask is not None:
-                    cv2.imwrite(
-                        os.path.join(frames_dir, f'{stem}_mask.png'),
-                        self._last_seg_mask)
-                if self._last_seg_boxes is not None:
-                    with open(os.path.join(frames_dir, f'{stem}_bbox.json'), 'w') as f:
-                        json.dump(self._last_seg_boxes, f, indent=2)
+        cv2.imwrite(os.path.join(frames_dir, f'{stem}_depth.png'), depth)  # 16-bit PNG
+        if self._last_seg_mask is not None:
+            cv2.imwrite(os.path.join(frames_dir, f'{stem}_mask.png'), self._last_seg_mask)
+        if self._last_seg_boxes is not None:
+            with open(os.path.join(frames_dir, f'{stem}_bbox.json'), 'w') as f:
+                json.dump(self._last_seg_boxes, f, indent=2)
 
-        # ── Append CSV row ────────────────────────────────────────────────────
-        if csv_on:
-            self._repeat_idx += 1
-            csv_path = os.path.join(root, 'runs.csv')
-            new_file = not os.path.exists(csv_path)
-            with open(csv_path, 'a', newline='') as f:
-                w = csv.writer(f)
-                if new_file:
-                    w.writerow([
-                        'timestamp', 'trial_id', 'repeat_idx', 'trial_note',
-                        'image_name', 'method', 'deformation_level',
-                        'vlm_ms', 'sam_ms', 'scoring_ms', 'total_ms',
-                        'grasp_x', 'grasp_y', 'grasp_z',
-                        'score', 'num_objects',
-                        'grasp_success',   # filled later by popup after Execute
-                    ])
-                p   = best.pose.pose.position
-                vlm = self._last_vlm_ms or 0.0
-                sam = self._last_sam_ms or 0.0
-                scr = float(compute_resp.scoring_time_ms)
-                w.writerow([
-                    time.strftime('%Y-%m-%dT%H:%M:%S'),
-                    self.trial_id.get().strip(),
-                    self._repeat_idx,
-                    self.trial_note.get().strip(),
-                    stem,
-                    best.method,
-                    int(self.deformation.get()),
-                    f'{vlm:.2f}', f'{sam:.2f}', f'{scr:.2f}', f'{(vlm+sam+scr):.2f}',
-                    f'{p.x:.6f}', f'{p.y:.6f}', f'{p.z:.6f}',
-                    f'{best.score:.4f}',
-                    int(self._last_num_objects or 0),
-                    '',   # grasp_success — empty until Execute popup answers
-                ])
-            self._pending_success_row = True
-            self.status(f'Logged → {csv_path}  (trial={self.trial_id.get()}, repeat={self._repeat_idx})')
+    # ── CSV ───────────────────────────────────────────────────────────────────
+
+    def _handle_logging(self, compute_resp, best):
+        if not self.csv_enabled.get():
+            return
+        if self._current_frame_stem is None:
+            # Compute pressed without a prior Segment this session — make a stem.
+            self._begin_new_frame()
+
+        self._repeat_idx += 1
+        self._update_frame_label()
+
+        csv_path = os.path.join(self.log_dir.get(), 'runs.csv')
+        os.makedirs(self.log_dir.get(), exist_ok=True)
+        new_file = not os.path.exists(csv_path)
+        with open(csv_path, 'a', newline='') as f:
+            w = csv.writer(f)
+            if new_file:
+                w.writerow(CSV_HEADER)
+            p   = best.pose.pose.position
+            vlm = self._last_vlm_ms or 0.0
+            sam = self._last_sam_ms or 0.0
+            scr = float(compute_resp.scoring_time_ms)
+            w.writerow([
+                self.experiment.get(),
+                time.strftime('%Y-%m-%dT%H:%M:%S'),
+                self.trial_id.get().strip(),
+                self._frame_id,
+                self._repeat_idx,
+                self.trial_note.get().strip(),
+                self._current_frame_stem,
+                best.method,
+                int(self.deformation.get()),
+                f'{vlm:.2f}', f'{sam:.2f}', f'{scr:.2f}', f'{(vlm+sam+scr):.2f}',
+                f'{p.x:.6f}', f'{p.y:.6f}', f'{p.z:.6f}',
+                f'{best.score:.4f}',
+                int(self._last_num_objects or 0),
+                '',
+            ])
+        self._pending_success_row = True
+        self.status(
+            f'Logged  trial={self.trial_id.get()} frame={self._frame_id} '
+            f'repeat={self._repeat_idx} method={best.method}')
 
     # ── Grasp success popup ───────────────────────────────────────────────────
 
     def _ask_and_record_success(self):
-        """Modal dialog after Execute. Writes 0/1 into the last CSV row's
-        grasp_success column. Silently skips if nothing is pending."""
         if not self._pending_success_row:
             return
         ans = messagebox.askyesnocancel(
@@ -398,7 +428,6 @@ class SuctionGUI:
             self.status('Could not update CSV (file or column missing)')
 
     def _update_last_csv_success(self, success: bool) -> bool:
-        """Read the CSV, write success value into the last row, save back."""
         csv_path = os.path.join(self.log_dir.get(), 'runs.csv')
         if not os.path.exists(csv_path):
             return False
@@ -451,7 +480,7 @@ class SuctionGUI:
             if r.success:
                 self._cache_seg_result(r)
                 self.status(
-                    f'Segmented: {r.message}  '
+                    f'Segmented (frame {self._frame_id}): {r.message}  '
                     f'vlm={r.vlm_time_ms:.0f}ms  sam={r.sam_time_ms:.0f}ms')
             else:
                 self.status(f'Segment error: {r.message}')
@@ -516,7 +545,6 @@ class SuctionGUI:
             self.status(f'Grasp failed: {e}')
         finally:
             self._busy('grasp', False)
-            # Show success popup — blocks Tk loop until answered (intentional)
             self._ask_and_record_success()
 
     # ── AUTO pipeline ─────────────────────────────────────────────────────────
