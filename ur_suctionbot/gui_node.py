@@ -5,13 +5,21 @@ Drives the camera, segmentation, suction-scoring and arm nodes over their
 services/action. Run with:  ros2 run ur_suctionbot gui_node.py
 """
 
+import csv
+import json
+import os
 import threading
+import time
 import tkinter as tk
-from tkinter import ttk
+from tkinter import messagebox, ttk
+
+import cv2
+import numpy as np
 
 import rclpy
 from rclpy.node import Node
 from rclpy.action import ActionClient
+from sensor_msgs.msg import Image
 from std_srvs.srv import Trigger
 
 from ur_suctionbot.srv import ComputeSuction, Segment
@@ -21,7 +29,7 @@ from ur_suctionbot.msg import GraspCandidate
 
 TRACKED_NODES = ('camera_node', 'segmentation_node', 'suction_node', 'arm_node')
 
-OK_COLOR = '#00cc44'
+OK_COLOR   = '#00cc44'
 DOWN_COLOR = '#cc2200'
 IDLE_COLOR = 'gray'
 
@@ -31,16 +39,43 @@ class GuiNode(Node):
         super().__init__('gui_node')
 
         ns = '/ur_suctionbot'
-        self.compute = self.create_client(ComputeSuction, f'{ns}/suction/compute')
-        self.segment = self.create_client(Segment, f'{ns}/segmentation/segment')
-        self.home = self.create_client(Trigger, f'{ns}/arm/go_home')
-        self.clear_mask = self.create_client(Trigger, f'{ns}/suction/clear_mask')
-        self.grasp = ActionClient(self, ExecuteGrasp, f'{ns}/arm/execute_grasp')
+        self.compute    = self.create_client(ComputeSuction, f'{ns}/suction/compute')
+        self.segment    = self.create_client(Segment,        f'{ns}/segmentation/segment')
+        self.home       = self.create_client(Trigger,        f'{ns}/arm/go_home')
+        self.clear_mask = self.create_client(Trigger,        f'{ns}/suction/clear_mask')
+        self.grasp      = ActionClient(self, ExecuteGrasp,   f'{ns}/arm/execute_grasp')
+
+        # Latest camera frames (thread-safe via _lock)
+        self._lock       = threading.Lock()
+        self._last_color = None
+        self._last_depth = None
+
+        self.create_subscription(Image, f'{ns}/camera/color/image_raw', self._color_cb, 10)
+        self.create_subscription(Image, f'{ns}/camera/depth/image_raw', self._depth_cb, 10)
+
+    def _color_cb(self, msg: Image):
+        arr = np.frombuffer(msg.data, dtype=np.uint8).reshape(msg.height, msg.width, -1)
+        with self._lock:
+            self._last_color = arr.copy()
+
+    def _depth_cb(self, msg: Image):
+        arr = np.frombuffer(msg.data, dtype=np.uint16).reshape(msg.height, msg.width)
+        with self._lock:
+            self._last_depth = arr.copy()
+
+    def latest_frames(self):
+        """Return (color_rgb, depth_uint16) copies or None if not yet received."""
+        with self._lock:
+            if self._last_color is None or self._last_depth is None:
+                return None
+            return self._last_color.copy(), self._last_depth.copy()
 
     def alive_nodes(self):
         present = {n for n, _ in self.get_node_names_and_namespaces()}
         return {name: name in present for name in TRACKED_NODES}
 
+
+# ── GUI ───────────────────────────────────────────────────────────────────────
 
 class SuctionGUI:
     def __init__(self, node: GuiNode):
@@ -50,51 +85,89 @@ class SuctionGUI:
         self.root.resizable(False, False)
         pad = {'padx': 8, 'pady': 4}
 
-        # Status lights
-        status = ttk.LabelFrame(self.root, text='Nodes')
-        status.pack(fill='x', **pad)
+        # ── Node status lights ────────────────────────────────────────────────
+        status_frame = ttk.LabelFrame(self.root, text='Nodes')
+        status_frame.pack(fill='x', **pad)
         self.lights = {}
         for i, name in enumerate(TRACKED_NODES):
-            lbl = tk.Label(status, text=f'\u25cf {name}', font=('monospace', 10), fg=IDLE_COLOR)
+            lbl = tk.Label(status_frame, text=f'\u25cf {name}',
+                           font=('monospace', 10), fg=IDLE_COLOR)
             lbl.grid(row=i // 2, column=i % 2, sticky='w', padx=8, pady=1)
             self.lights[name] = lbl
 
-        # Scoring method
-        method = ttk.LabelFrame(self.root, text='Scoring method')
-        method.pack(fill='x', **pad)
+        # ── Scoring method ────────────────────────────────────────────────────
+        method_frame = ttk.LabelFrame(self.root, text='Scoring method')
+        method_frame.pack(fill='x', **pad)
         self.method = tk.StringVar(value='knn')
         for m in ('knn', 'sobel', 'ransac'):
-            ttk.Radiobutton(method, text=m.upper(), variable=self.method,
+            ttk.Radiobutton(method_frame, text=m.upper(), variable=self.method,
                             value=m).pack(side='left', padx=8, pady=4)
 
-        # Parameters
+        # ── Parameters ───────────────────────────────────────────────────────
         params = ttk.LabelFrame(self.root, text='Parameters')
         params.pack(fill='x', **pad)
         self.threshold = tk.DoubleVar(value=0.7)
-        self.cup = tk.DoubleVar(value=20.0)
-        self.dry_run = tk.BooleanVar(value=False)
+        self.cup       = tk.DoubleVar(value=20.0)
+        self.dry_run   = tk.BooleanVar(value=False)
         self.theta_max = tk.DoubleVar(value=15.0)
         self.band      = tk.DoubleVar(value=10.0)
         self.sigma_tol = tk.DoubleVar(value=0.35)
-        ttk.Label(params, text='Threshold (0-1)').grid(row=0, column=0, sticky='w', padx=8, pady=2)
-        ttk.Spinbox(params, from_=0.0, to=1.0, increment=0.05,
-                    textvariable=self.threshold, width=8).grid(row=0, column=1, padx=8, pady=2)
-        ttk.Label(params, text='Cup \u00f8 (mm)').grid(row=1, column=0, sticky='w', padx=8, pady=2)
-        ttk.Spinbox(params, from_=0.0, to=100.0, increment=5.0,
-                    textvariable=self.cup, width=8).grid(row=1, column=1, padx=8, pady=2)
-        ttk.Label(params, text='θ_max (deg)').grid(row=2, column=0, sticky='w', padx=8, pady=2)
-        ttk.Spinbox(params, from_=0.0, to=60.0, increment=1.0,
-                    textvariable=self.theta_max, width=8).grid(row=2, column=1, padx=8, pady=2)
 
-        ttk.Label(params, text='Band (deg)').grid(row=3, column=0, sticky='w', padx=8, pady=2)
-        ttk.Spinbox(params, from_=0.0, to=30.0, increment=1.0,
-                    textvariable=self.band, width=8).grid(row=3, column=1, padx=8, pady=2)
+        rows = [
+            ('Threshold (0-1)', self.threshold, 0.0, 1.0,  0.05),
+            ('Cup \u00f8 (mm)', self.cup,        0.0, 100.0, 5.0),
+            ('\u03b8_max (deg)', self.theta_max, 0.0,  60.0, 1.0),
+            ('Band (deg)',       self.band,       0.0,  30.0, 1.0),
+            ('\u03c3_tol (0-0.5)', self.sigma_tol, 0.01, 0.5, 0.01),
+        ]
+        for r, (label, var, lo, hi, inc) in enumerate(rows):
+            ttk.Label(params, text=label).grid(row=r, column=0, sticky='w', padx=8, pady=2)
+            ttk.Spinbox(params, from_=lo, to=hi, increment=inc,
+                        textvariable=var, width=8).grid(row=r, column=1, padx=8, pady=2)
 
-        ttk.Label(params, text='σ_tol (0-0.5)').grid(row=4, column=0, sticky='w', padx=8, pady=2)
-        ttk.Spinbox(params, from_=0.01, to=0.5, increment=0.01,
-                    textvariable=self.sigma_tol, width=8).grid(row=4, column=1, padx=8, pady=2)
+        # ── Logging ───────────────────────────────────────────────────────────
+        logging = ttk.LabelFrame(self.root, text='Logging')
+        logging.pack(fill='x', **pad)
 
-        # Actions. Buttons that move the arm are tinted red
+        self.save_frame_enabled = tk.BooleanVar(value=False)
+        self.csv_enabled        = tk.BooleanVar(value=False)
+        self.log_dir            = tk.StringVar(value=os.path.expanduser('~/geosuctionbot_logs'))
+        self.deformation        = tk.IntVar(value=1)
+        self.trial_id           = tk.StringVar(value='trial_001')
+        self.trial_note         = tk.StringVar(value='')
+        self._repeat_idx        = 0
+
+        ttk.Checkbutton(logging, text='Save frame (RGB + depth + mask + bbox)',
+                        variable=self.save_frame_enabled).grid(
+                            row=0, column=0, columnspan=3, sticky='w', padx=8, pady=2)
+        ttk.Checkbutton(logging, text='Append to CSV',
+                        variable=self.csv_enabled).grid(
+                            row=1, column=0, columnspan=3, sticky='w', padx=8, pady=2)
+
+        ttk.Label(logging, text='Log dir').grid(row=2, column=0, sticky='w', padx=8)
+        ttk.Entry(logging, textvariable=self.log_dir, width=30).grid(
+            row=2, column=1, columnspan=2, sticky='ew', padx=8, pady=2)
+
+        ttk.Label(logging,
+                  text='Deformation  (1=pristine, 2=visible crease/dent, 3=severely crushed)').grid(
+            row=3, column=0, columnspan=2, sticky='w', padx=8)
+        ttk.Spinbox(logging, from_=1, to=3, increment=1,
+                    textvariable=self.deformation, width=4).grid(
+                        row=3, column=2, sticky='w', padx=8, pady=2)
+
+        ttk.Label(logging, text='Trial ID').grid(row=4, column=0, sticky='w', padx=8)
+        ttk.Entry(logging, textvariable=self.trial_id, width=16).grid(
+            row=4, column=1, sticky='w', padx=8, pady=2)
+        ttk.Button(logging, text='New trial',
+                   command=self._new_trial).grid(row=4, column=2, sticky='w', padx=8, pady=2)
+
+        ttk.Label(logging, text='Note').grid(row=5, column=0, sticky='w', padx=8)
+        ttk.Entry(logging, textvariable=self.trial_note, width=30).grid(
+            row=5, column=1, columnspan=2, sticky='ew', padx=8, pady=2)
+
+        logging.columnconfigure(1, weight=1)
+
+        # ── Actions ───────────────────────────────────────────────────────────
         actions = ttk.LabelFrame(self.root, text='Actions')
         actions.pack(fill='x', **pad)
         self.buttons = {}
@@ -111,17 +184,28 @@ class SuctionGUI:
             btn.grid(row=r, column=c, sticky='ew', padx=4, pady=3)
             self.buttons[key] = btn
 
-        auto = tk.Button(actions, text='AUTO  \u00b7  segment \u2192 compute \u2192 grasp',
-                         command=self.on_auto, font=('sans', 10, 'bold'), bg='#9a5b00', fg='white')
-        auto.grid(row=2, column=0, columnspan=2, sticky='ew', padx=4, pady=(6, 3))
+        # AUTO button + execute checkbox on the same row
+        self.auto_execute = tk.BooleanVar(value=False)
+        self.auto_execute.trace_add('write', lambda *_: self._refresh_auto_label())
+
+        auto = tk.Button(actions, text='', command=self.on_auto,
+                         font=('sans', 10, 'bold'), bg='#9a5b00', fg='white')
+        auto.grid(row=2, column=0, sticky='ew', padx=4, pady=(6, 3))
         self.buttons['auto'] = auto
+
+        ttk.Checkbutton(actions, text='Execute',
+                        variable=self.auto_execute).grid(
+                            row=2, column=1, sticky='w', padx=8, pady=(6, 3))
+
+        self._refresh_auto_label()
+
         actions.columnconfigure(0, weight=1)
         actions.columnconfigure(1, weight=1)
 
-        # Last compute result
+        # ── Last compute result ───────────────────────────────────────────────
         result = ttk.LabelFrame(self.root, text='Last result')
         result.pack(fill='x', **pad)
-        self.lbl_score = tk.Label(result, text='Score:  \u2014', font=('monospace', 10))
+        self.lbl_score  = tk.Label(result, text='Score:  \u2014', font=('monospace', 10))
         self.lbl_method = tk.Label(result, text='Method: \u2014', font=('monospace', 10))
         self.lbl_score.pack(anchor='w', padx=8)
         self.lbl_method.pack(anchor='w', padx=8)
@@ -129,15 +213,25 @@ class SuctionGUI:
         self.statusbar = tk.Label(self.root, text='Ready', bd=1, relief='sunken', anchor='w')
         self.statusbar.pack(fill='x', side='bottom')
 
+        # ── Segmentation cache (filled by _segment_done) ──────────────────────
+        self._last_seg_mask    = None   # numpy uint8 labeled
+        self._last_seg_boxes   = None   # list of dicts
+        self._last_vlm_ms      = None
+        self._last_sam_ms      = None
+        self._last_num_objects = None
+
+        # ── CSV pending-success state ─────────────────────────────────────────
+        self._pending_success_row = False
+
         self.poll_nodes()
 
-    # Helpers -----------------------------------------------------------------
+    # ── Helpers ───────────────────────────────────────────────────────────────
 
     def status(self, text):
         self.statusbar.config(text=text)
 
     def ui(self, fn, *args):
-        """Run a callback on the tk thread (futures fire on the ROS thread)."""
+        """Run a callback on the Tk thread (futures fire on the ROS thread)."""
         self.root.after(0, fn, *args)
 
     def poll_nodes(self):
@@ -160,21 +254,168 @@ class SuctionGUI:
 
     def _compute_request(self):
         req = ComputeSuction.Request()
-        req.method = self.method.get()
-        req.threshold = float(self.threshold.get())
+        req.method         = self.method.get()
+        req.threshold      = float(self.threshold.get())
         req.cup_diameter_mm = float(self.cup.get())
-        req.theta_max_deg = float(self.theta_max.get())
-        req.band_deg = float(self.band.get())
-        req.sigma_tol = float(self.sigma_tol.get())
+        req.theta_max_deg  = float(self.theta_max.get())
+        req.band_deg       = float(self.band.get())
+        req.sigma_tol      = float(self.sigma_tol.get())
         return req
 
     def _grasp_goal(self):
-        goal = ExecuteGrasp.Goal()
+        goal           = ExecuteGrasp.Goal()
         goal.candidate = GraspCandidate()  # arm node uses latest published best
-        goal.dry_run = bool(self.dry_run.get())
+        goal.dry_run   = bool(self.dry_run.get())
         return goal
 
-    # Home --------------------------------------------------------------------
+    # ── Trial / logging helpers ───────────────────────────────────────────────
+
+    def _new_trial(self):
+        current = self.trial_id.get().strip()
+        try:
+            prefix, num = current.rsplit('_', 1)
+            nxt = f'{prefix}_{int(num) + 1:03d}'
+        except (ValueError, IndexError):
+            nxt = 'trial_001'
+        self.trial_id.set(nxt)
+        self._repeat_idx = 0
+        self.status(f'New trial: {nxt}  (repeat counter reset)')
+
+    def _refresh_auto_label(self):
+        if self.auto_execute.get():
+            text = 'AUTO  \u00b7  segment \u2192 compute \u2192 grasp'
+        else:
+            text = 'AUTO  \u00b7  segment \u2192 compute'
+        self.buttons['auto'].config(text=text)
+
+    def _cache_seg_result(self, r):
+        """Store segmentation outputs for use in the next _handle_logging call."""
+        try:
+            m = r.mask
+            if m.height > 0 and m.width > 0:
+                self._last_seg_mask = np.frombuffer(
+                    m.data, dtype=np.uint8).reshape(m.height, m.width).copy()
+            else:
+                self._last_seg_mask = None
+            self._last_seg_boxes   = json.loads(r.boxes_json) if r.boxes_json else []
+            self._last_vlm_ms      = float(r.vlm_time_ms)
+            self._last_sam_ms      = float(r.sam_time_ms)
+            self._last_num_objects = int(r.num_objects)
+        except Exception as e:
+            self.node.get_logger().warn(f'Seg cache failed: {e}')
+
+    def _handle_logging(self, compute_resp, best):
+        """Save frame files and/or append a CSV row after a successful compute."""
+        save   = self.save_frame_enabled.get()
+        csv_on = self.csv_enabled.get()
+        if not (save or csv_on):
+            return
+
+        # Unique basename shared by all files from this frame
+        stem = (time.strftime('frame_%Y%m%d_%H%M%S_')
+                + f'{int(time.time() * 1e6) % 1_000_000:06d}')
+        root = self.log_dir.get()
+        os.makedirs(root, exist_ok=True)
+
+        # ── Save frame files ──────────────────────────────────────────────────
+        if save:
+            frames_dir = os.path.join(root, 'frames')
+            os.makedirs(frames_dir, exist_ok=True)
+            frames = self.node.latest_frames()
+            if frames is None:
+                self.status('Save skipped: no RGB/depth received yet')
+            else:
+                color, depth = frames
+                cv2.imwrite(
+                    os.path.join(frames_dir, f'{stem}_rgb.png'),
+                    cv2.cvtColor(color, cv2.COLOR_RGB2BGR))
+                # 16-bit PNG — lossless, readable via cv2.imread(..., IMREAD_UNCHANGED)
+                cv2.imwrite(
+                    os.path.join(frames_dir, f'{stem}_depth.png'), depth)
+                if self._last_seg_mask is not None:
+                    cv2.imwrite(
+                        os.path.join(frames_dir, f'{stem}_mask.png'),
+                        self._last_seg_mask)
+                if self._last_seg_boxes is not None:
+                    with open(os.path.join(frames_dir, f'{stem}_bbox.json'), 'w') as f:
+                        json.dump(self._last_seg_boxes, f, indent=2)
+
+        # ── Append CSV row ────────────────────────────────────────────────────
+        if csv_on:
+            self._repeat_idx += 1
+            csv_path = os.path.join(root, 'runs.csv')
+            new_file = not os.path.exists(csv_path)
+            with open(csv_path, 'a', newline='') as f:
+                w = csv.writer(f)
+                if new_file:
+                    w.writerow([
+                        'timestamp', 'trial_id', 'repeat_idx', 'trial_note',
+                        'image_name', 'method', 'deformation_level',
+                        'vlm_ms', 'sam_ms', 'scoring_ms', 'total_ms',
+                        'grasp_x', 'grasp_y', 'grasp_z',
+                        'score', 'num_objects',
+                        'grasp_success',   # filled later by popup after Execute
+                    ])
+                p   = best.pose.pose.position
+                vlm = self._last_vlm_ms or 0.0
+                sam = self._last_sam_ms or 0.0
+                scr = float(compute_resp.scoring_time_ms)
+                w.writerow([
+                    time.strftime('%Y-%m-%dT%H:%M:%S'),
+                    self.trial_id.get().strip(),
+                    self._repeat_idx,
+                    self.trial_note.get().strip(),
+                    stem,
+                    best.method,
+                    int(self.deformation.get()),
+                    f'{vlm:.2f}', f'{sam:.2f}', f'{scr:.2f}', f'{(vlm+sam+scr):.2f}',
+                    f'{p.x:.6f}', f'{p.y:.6f}', f'{p.z:.6f}',
+                    f'{best.score:.4f}',
+                    int(self._last_num_objects or 0),
+                    '',   # grasp_success — empty until Execute popup answers
+                ])
+            self._pending_success_row = True
+            self.status(f'Logged → {csv_path}  (trial={self.trial_id.get()}, repeat={self._repeat_idx})')
+
+    # ── Grasp success popup ───────────────────────────────────────────────────
+
+    def _ask_and_record_success(self):
+        """Modal dialog after Execute. Writes 0/1 into the last CSV row's
+        grasp_success column. Silently skips if nothing is pending."""
+        if not self._pending_success_row:
+            return
+        ans = messagebox.askyesnocancel(
+            'Grasp outcome',
+            'Did the suction grasp succeed?\n\n'
+            'Yes = success   |   No = failure   |   Cancel = leave empty')
+        self._pending_success_row = False
+        if ans is None:
+            self.status('Grasp outcome skipped — row left empty')
+            return
+        if self._update_last_csv_success(bool(ans)):
+            self.status(f'Logged grasp_success={int(ans)}')
+        else:
+            self.status('Could not update CSV (file or column missing)')
+
+    def _update_last_csv_success(self, success: bool) -> bool:
+        """Read the CSV, write success value into the last row, save back."""
+        csv_path = os.path.join(self.log_dir.get(), 'runs.csv')
+        if not os.path.exists(csv_path):
+            return False
+        with open(csv_path, 'r', newline='') as f:
+            rows = list(csv.reader(f))
+        if len(rows) < 2:
+            return False
+        try:
+            col = rows[0].index('grasp_success')
+        except ValueError:
+            return False
+        rows[-1][col] = '1' if success else '0'
+        with open(csv_path, 'w', newline='') as f:
+            csv.writer(f).writerows(rows)
+        return True
+
+    # ── Home ──────────────────────────────────────────────────────────────────
 
     def on_home(self):
         if not self.node.home.service_is_ready():
@@ -192,30 +433,7 @@ class SuctionGUI:
         finally:
             self._busy('home', False)
 
-    # Compute -----------------------------------------------------------------
-
-    def on_compute(self):
-        if not self.node.compute.service_is_ready():
-            self.status('Suction service not available')
-            return
-        self._busy('compute', True, 'Computing...')
-        fut = self.node.compute.call_async(self._compute_request())
-        fut.add_done_callback(lambda f: self.ui(self._compute_done, f))
-
-    def _compute_done(self, fut):
-        try:
-            r = fut.result()
-            if r.success:
-                self._show_result(r.best_candidate.score, r.best_candidate.method)
-                self.status('Done')
-            else:
-                self.status(f'Error: {r.message}')
-        except Exception as e:
-            self.status(f'Compute failed: {e}')
-        finally:
-            self._busy('compute', False)
-
-    # Segment -----------------------------------------------------------------
+    # ── Segment ───────────────────────────────────────────────────────────────
 
     def on_segment(self):
         if not self.node.segment.service_is_ready():
@@ -230,21 +448,51 @@ class SuctionGUI:
     def _segment_done(self, fut):
         try:
             r = fut.result()
-            self.status(f'Segmented: {r.message}' if r.success else f'Segment error: {r.message}')
+            if r.success:
+                self._cache_seg_result(r)
+                self.status(
+                    f'Segmented: {r.message}  '
+                    f'vlm={r.vlm_time_ms:.0f}ms  sam={r.sam_time_ms:.0f}ms')
+            else:
+                self.status(f'Segment error: {r.message}')
         except Exception as e:
             self.status(f'Segment failed: {e}')
         finally:
             self._busy('segment', False)
 
-    # Grasp (action) ----------------------------------------------------------
+    # ── Compute ───────────────────────────────────────────────────────────────
+
+    def on_compute(self):
+        if not self.node.compute.service_is_ready():
+            self.status('Suction service not available')
+            return
+        self._busy('compute', True, 'Computing...')
+        fut = self.node.compute.call_async(self._compute_request())
+        fut.add_done_callback(lambda f: self.ui(self._compute_done, f))
+
+    def _compute_done(self, fut):
+        try:
+            r = fut.result()
+            if r.success:
+                self._show_result(r.best_candidate.score, r.best_candidate.method)
+                self._handle_logging(r, r.best_candidate)
+                self.status(f'Done  scoring={r.scoring_time_ms:.0f}ms')
+            else:
+                self.status(f'Error: {r.message}')
+        except Exception as e:
+            self.status(f'Compute failed: {e}')
+        finally:
+            self._busy('compute', False)
+
+    # ── Grasp (action) ────────────────────────────────────────────────────────
 
     def on_grasp(self):
         if not self.node.grasp.wait_for_server(timeout_sec=1.0):
             self.status('Arm action server not available')
             return
         self._busy('grasp', True, 'Executing grasp...')
-        send = self.node.grasp.send_goal_async(self._grasp_goal(),
-                                               feedback_callback=self._grasp_feedback)
+        send = self.node.grasp.send_goal_async(
+            self._grasp_goal(), feedback_callback=self._grasp_feedback)
         send.add_done_callback(self._grasp_accepted)
 
     def _grasp_accepted(self, fut):
@@ -253,7 +501,8 @@ class SuctionGUI:
             self.ui(self.status, 'Grasp rejected (already executing?)')
             self.ui(self._busy, 'grasp', False)
             return
-        handle.get_result_async().add_done_callback(lambda f: self.ui(self._grasp_done, f))
+        handle.get_result_async().add_done_callback(
+            lambda f: self.ui(self._grasp_done, f))
 
     def _grasp_feedback(self, msg):
         fb = msg.feedback
@@ -267,8 +516,10 @@ class SuctionGUI:
             self.status(f'Grasp failed: {e}')
         finally:
             self._busy('grasp', False)
+            # Show success popup — blocks Tk loop until answered (intentional)
+            self._ask_and_record_success()
 
-    # Auto: run the full pipeline as one gated sequence -----------------------
+    # ── AUTO pipeline ─────────────────────────────────────────────────────────
 
     def on_auto(self):
         if any(str(b['state']) == 'disabled' for b in self.buttons.values()):
@@ -276,10 +527,11 @@ class SuctionGUI:
             return
         self._set_buttons('disabled')
         self._auto_steps = [
-            ('segment',       self._auto_segment),
-            ('compute',       self._auto_compute),
-            ('execute grasp', self._auto_grasp),
+            ('segment', self._auto_segment),
+            ('compute', self._auto_compute),
         ]
+        if self.auto_execute.get():
+            self._auto_steps.append(('execute grasp', self._auto_grasp))
         self._begin_step(0)
 
     def _begin_step(self, i):
@@ -296,7 +548,6 @@ class SuctionGUI:
             self.status(f'Auto complete: {msg}' if msg else 'Auto complete')
             self._set_buttons('normal')
             return
-        
         self.root.after(800, lambda: self._begin_step(i + 1))
 
     def _auto_segment(self, done):
@@ -308,13 +559,17 @@ class SuctionGUI:
         def cb(f):
             try:
                 r = f.result()
+                if r.success:
+                    self.ui(self._cache_seg_result, r)
+                    self.ui(self.status,
+                            f'Segmented: {r.message}  '
+                            f'vlm={r.vlm_time_ms:.0f}ms  sam={r.sam_time_ms:.0f}ms')
                 done(r.success, r.message)
             except Exception as e:
                 done(False, str(e))
 
         if self.node.clear_mask.service_is_ready():
             self.node.clear_mask.call_async(Trigger.Request())
-
         self.node.segment.call_async(req).add_done_callback(cb)
 
     def _auto_compute(self, done):
@@ -326,9 +581,11 @@ class SuctionGUI:
                 r = f.result()
                 if r.success:
                     self.ui(self._show_result, r.best_candidate.score, r.best_candidate.method)
+                    self.ui(self._handle_logging, r, r.best_candidate)
                 done(r.success, r.message)
             except Exception as e:
                 done(False, str(e))
+
         self.node.compute.call_async(self._compute_request()).add_done_callback(cb)
 
     def _auto_grasp(self, done):
@@ -338,18 +595,23 @@ class SuctionGUI:
         def accepted(f):
             handle = f.result()
             if not handle.accepted:
+                self.ui(self._ask_and_record_success)
                 return done(False, 'rejected by arm node')
 
             def result_cb(rf):
                 try:
                     r = rf.result().result
+                    self.ui(self._ask_and_record_success)
                     done(r.success, f'{r.message} [{r.execution_time_sec:.1f}s]')
                 except Exception as e:
+                    self.ui(self._ask_and_record_success)
                     done(False, str(e))
+
             handle.get_result_async().add_done_callback(result_cb)
 
         self.node.grasp.send_goal_async(
-            self._grasp_goal(), feedback_callback=self._grasp_feedback).add_done_callback(accepted)
+            self._grasp_goal(),
+            feedback_callback=self._grasp_feedback).add_done_callback(accepted)
 
     def run(self):
         self.root.mainloop()

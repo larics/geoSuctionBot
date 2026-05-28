@@ -4,3 +4,6 @@ bool success
 string message
 sensor_msgs/Image mask         # binary mask, same dimensions as RGB image
 int32 num_objects              # how many objects detected
+string boxes_json              # JSON: [{"label":"...","confidence":0.x,"box":[x0,y0,x1,y1]}, ...]
+float32 vlm_time_ms            # time for Gemini detection
+float32 sam_time_ms            # time for SAM2 segmentation

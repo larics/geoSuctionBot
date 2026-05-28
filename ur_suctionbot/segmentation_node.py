@@ -21,6 +21,7 @@ Service:
 import os
 import json
 import struct
+import time
 
 import numpy as np
 import cv2
@@ -83,7 +84,8 @@ class SegmentationNode(Node):
         self._load_models()
         self.get_logger().info('Segmentation node ready')
 
-    # Subscribers
+    # ── Subscribers ───────────────────────────────────────────────────────────
+
     def _color_cb(self, msg: Image):
         self._last_color = np.frombuffer(msg.data, dtype=np.uint8).reshape(msg.height, msg.width, -1)
         self._last_header = msg.header
@@ -95,7 +97,8 @@ class SegmentationNode(Node):
         self._fx, self._cx = msg.k[0], msg.k[2]
         self._fy, self._cy = msg.k[4], msg.k[5]
 
-    # Model setup
+    # ── Model setup ───────────────────────────────────────────────────────────
+
     def _load_models(self):
         self.get_logger().info('Loading SAM2...')
         import torch
@@ -123,7 +126,8 @@ class SegmentationNode(Node):
         self._gemini = genai.Client(api_key=api_key)
         self.get_logger().info('Gemini ready')
 
-    # Gemini detection
+    # ── Gemini detection ──────────────────────────────────────────────────────
+
     def _gemini_detect(self, img_rgb: np.ndarray):
         """Run Gemini on an RGB image, return (detections, pixel_boxes)."""
         from PIL import Image as PILImage
@@ -160,7 +164,8 @@ class SegmentationNode(Node):
             self.get_logger().warn(f'Gemini parse error: {e}')
             return []
 
-    # SAM2 segmentation
+    # ── SAM2 segmentation ─────────────────────────────────────────────────────
+
     def _sam2_segment(self, img_rgb: np.ndarray, boxes):
         """Run SAM2 per box, return a list of boolean masks."""
         if not boxes:
@@ -175,7 +180,8 @@ class SegmentationNode(Node):
             masks.append(m[int(np.argmax(scores))].astype(bool))
         return masks
 
-    # Visualization
+    # ── Visualization ─────────────────────────────────────────────────────────
+
     def build_overlay(self, img_rgb, detections, boxes_px, masks):
         """Draw SAM2 masks and Gemini boxes onto the image, return BGR."""
         vis = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2BGR).copy()
@@ -200,16 +206,17 @@ class SegmentationNode(Node):
 
         return vis
 
+    # ── Point cloud ───────────────────────────────────────────────────────────
 
     def _build_masked_pointcloud(self, depth, masks, header) -> PointCloud2:
         """Back-project masked depth pixels, tagging each with its mask_id."""
         d = depth.astype(np.float64) * self.depth_scale
- 
+
         point_dtype = np.dtype([
             ('x', '<f4'), ('y', '<f4'), ('z', '<f4'),
             ('u', '<i4'), ('v', '<i4'), ('mask_id', '<i4'),
         ])
- 
+
         fields = [
             PointField(name='x', offset=0, datatype=PointField.FLOAT32, count=1),
             PointField(name='y', offset=4, datatype=PointField.FLOAT32, count=1),
@@ -218,7 +225,7 @@ class SegmentationNode(Node):
             PointField(name='v', offset=16, datatype=PointField.INT32, count=1),
             PointField(name='mask_id', offset=20, datatype=PointField.INT32, count=1),
         ]
- 
+
         chunks = []
         for mid, mask in enumerate(masks):
             valid = mask & (d > 0) & np.isfinite(d)
@@ -235,10 +242,10 @@ class SegmentationNode(Node):
             arr['mask_id'] = mid
             chunks.append(arr)
             self.get_logger().info(f'  mask {mid}: {len(u_idx)} points')
- 
+
         points = np.concatenate(chunks) if chunks else np.empty(0, dtype=point_dtype)
         total = len(points)
- 
+
         msg = PointCloud2()
         msg.header = header
         msg.height = 1
@@ -250,9 +257,9 @@ class SegmentationNode(Node):
         msg.data = points.tobytes()
         msg.is_dense = True
         return msg
- 
 
-    # Service callback
+    # ── Service callback ──────────────────────────────────────────────────────
+
     def _segment_cb(self, request, response):
         if self._last_color is None or self._last_depth is None:
             response.success = False
@@ -265,26 +272,35 @@ class SegmentationNode(Node):
 
         try:
             img_rgb = self._last_color.copy()
-            depth = self._last_depth.copy()
-            header = self._last_header
-            H, W = img_rgb.shape[:2]
+            depth   = self._last_depth.copy()
+            header  = self._last_header
+            H, W    = img_rgb.shape[:2]
 
             if request.prompt:
                 self.prompt = request.prompt
 
+            # ── Gemini (timed) ────────────────────────────────────────────────
             self.get_logger().info('Running Gemini detection...')
+            t0 = time.perf_counter()
             detections, boxes_px = self._gemini_detect(img_rgb)
-            self.get_logger().info(f'Gemini found {len(detections)} object(s)')
+            vlm_ms = (time.perf_counter() - t0) * 1000.0
+            self.get_logger().info(
+                f'Gemini found {len(detections)} object(s) in {vlm_ms:.1f} ms')
 
+            # ── SAM2 (timed) ──────────────────────────────────────────────────
             self.get_logger().info('Running SAM2 segmentation...')
+            t1 = time.perf_counter()
             masks = self._sam2_segment(img_rgb, boxes_px)
-            self.get_logger().info(f'SAM2 produced {len(masks)} mask(s)')
+            sam_ms = (time.perf_counter() - t1) * 1000.0
+            self.get_logger().info(
+                f'SAM2 produced {len(masks)} mask(s) in {sam_ms:.1f} ms')
 
+            # ── Overlay + point cloud ─────────────────────────────────────────
             overlay_bgr = self.build_overlay(img_rgb, detections, boxes_px, masks)
             overlay_msg = Image()
             overlay_msg.header = header
             overlay_msg.height = H
-            overlay_msg.width = W
+            overlay_msg.width  = W
             overlay_msg.encoding = 'bgr8'
             overlay_msg.step = W * 3
             overlay_msg.data = overlay_bgr.tobytes()
@@ -295,13 +311,41 @@ class SegmentationNode(Node):
                 pc_msg = self._build_masked_pointcloud(depth, masks, header)
                 self.pub_points.publish(pc_msg)
                 num_points = pc_msg.width
-                self.get_logger().info(f'Published {num_points} masked points across {len(masks)} object(s)')
+                self.get_logger().info(
+                    f'Published {num_points} masked points across {len(masks)} object(s)')
             else:
                 self.get_logger().warn('No valid mask pixels - not publishing points')
 
-            response.success = True
-            response.message = f'Detected {len(detections)} object(s), masked {num_points} pixels'
+            # ── Build labeled mask (uint8: 0=background, k+1=object k) ────────
+            # NOTE: supports up to 255 objects per frame (uint8 limit).
+            labeled = np.zeros((H, W), dtype=np.uint8)
+            for k, m in enumerate(masks):
+                labeled[m] = k + 1
+            mask_msg = Image()
+            mask_msg.header   = header
+            mask_msg.height   = H
+            mask_msg.width    = W
+            mask_msg.encoding = 'mono8'
+            mask_msg.step     = W
+            mask_msg.data     = labeled.tobytes()
+
+            # ── Bounding boxes as JSON sidecar ────────────────────────────────
+            boxes_payload = []
+            for det, (x0, y0, x1, y1) in zip(detections, boxes_px):
+                boxes_payload.append({
+                    'label':      det.get('label', '?'),
+                    'confidence': float(det.get('confidence', 0.0)),
+                    'box':        [int(x0), int(y0), int(x1), int(y1)],
+                })
+
+            # ── Populate response ─────────────────────────────────────────────
+            response.success     = True
+            response.message     = f'Detected {len(detections)} object(s), masked {num_points} pixels'
             response.num_objects = len(detections)
+            response.mask        = mask_msg
+            response.boxes_json  = json.dumps(boxes_payload)
+            response.vlm_time_ms = float(vlm_ms)
+            response.sam_time_ms = float(sam_ms)
 
         except Exception as e:
             import traceback

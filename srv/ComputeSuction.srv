@@ -9,3 +9,4 @@ ur_suctionbot/GraspCandidate best_candidate
 ur_suctionbot/SuctionScore all_scores
 bool success
 string message
+float32 scoring_time_ms        # time for geometric scoring computation only
