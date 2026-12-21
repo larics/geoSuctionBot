@@ -191,7 +191,15 @@ ros2 service call /ur_suctionbot/arm/go_home std_srvs/srv/Trigger
 
 
 ## 6. Citation
-If you find the work here useful in you own research, please cite the paper:
+If you find the work here useful in your own research, please cite the paper ([IEEE Xplore](https://doi.org/10.23919/ICCAS71419.2026.11813933)):
+
 ```bibtex
-TBD
+@INPROCEEDINGS{11813933,
+  author={Maleti{\'c}, M. and Vasiljevi{\'c}, G.},
+  booktitle={2026 26th International Conference on Control, Automation and Systems (ICCAS)},
+  title={Training-free Suction Grasp Detection for Deformed Aseptic Cartons Using Vision-Language Models and Geometric Surface Scoring},
+  year={2026},
+  pages={575-580},
+  doi={10.23919/ICCAS71419.2026.11813933}
+}
 ```
